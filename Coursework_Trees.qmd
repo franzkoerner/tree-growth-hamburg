@@ -1,0 +1,2178 @@
+---
+title: "Coursework: Tree growth in Hamburg"
+subtitle: "The analysis of stress factors on the growth of trees located along streets in Hamburg."
+author: "Franz Körner"
+lang: en
+format:
+    html:
+        toc: true
+        toc-depth: 3
+        toc-location: left
+        toc-title: "Contents"
+        number-sections: true
+
+        theme: cosmo
+        code-fold: show
+        code-tools: true
+        fig-cap-location: bottom
+        html-math-method: mathjax
+
+        embed-resources: true
+        
+        df-print: paged
+    pdf:
+        fig-format: png
+        fig-dpi: 200
+---
+
+# Introduction
+
+This coursework investigates the extent to which various environmental factors influence the growth of roadside trees in Hamburg. Trees located along heavy infrastrucutre are exposed to multiple stress factors which create challenges for the proper growth. Factors such as soil sealing, traffic emissions and water availability via groundwater primarily influence the health of a street tree. The objective of this coursework is to determine whether the growth can be predicted based on the following environmental factors.
+
+The primary dataset for this analysis is the street tree register ([Straßenbaumkataster](https://suche.transparenz.hamburg.de/dataset/strassenbaumkataster-hamburg32)) from the [Hamburg Transparency Portal](https://transparenz.hamburg.de).
+
+![The transparency portal where the data set can be downloaded.](images/paste-1.png)
+
+The dependent variable, `growth_rate` is operationalized by calculating the average annual growth rate. This is achieved by deriving the `trunk_circumference` by the `standing_time`. The analysis focuses specifically on the population of established trees (standing time ≥ 15 years) to obtain reliable indicators for location-specific factors.
+
+To model the influence of the environment on tree growth, three additional datasets provide the independent variables:
+
+1.  Soil Sealing: A dataset for quantifying the surface impermeability within a 25-meter quadrant. This serves as an indicator of how well the roots get air underground. ([Bodenversiegelung und Bodenbedeckung Hamburg](https://suche.transparenz.hamburg.de/dataset/bodenversiegelung-und-bodenbedeckung-hamburg2))
+2.  Traffic Volume: Data measuring vehicle frequency on different points across the city, which serves as proxy for pollution and vibrations. ([Verkehrsstärken Hamburg](https://suche.transparenz.hamburg.de/dataset/verkehrsstaerken-hamburg14))
+3.  Depth to Groundwater: A dataset indicating the distance between the terrain surface and the groundwater level. This variable is crucial for assessing water availability. ([GrundwasserFlurabstand Hamburg](https://suche.transparenz.hamburg.de/dataset/grundwasserflurabstand-hamburg4))
+
+These external variables are spatially integrated into the street tree register. Using a spatial join based on the geometric coordinates of the trees, each individual tree is assigned specific values for traffic volume, soil sealing, and groundwater depth.
+
+# Collection / Preparation
+
+## Import and Basic Cleaning
+
+The datasets are accessed via the files in the working directory. A map of Hamburg is also loaded for better illustration.
+
+```{r}
+#| output: false
+library(here)
+library(tidyverse)
+library(sf)
+```
+
+### Import the map of Hamburg
+
+The map of Hamburg can also be downloaded via the [transparency portal](https://suche.transparenz.hamburg.de/dataset/alkis-verwaltungsgrenzen-hamburg30).
+
+```{r}
+#| output: false
+# load the hamburg map
+
+# st_read for geodata
+h_map <- st_read(here("datasets", "app_stadtteile_EPSG_25832.json"))
+
+h_map <- st_set_crs(h_map, 25832)
+```
+
+```{r}
+# contains Neuwerk, Scharhörn and Nigehörn (get removed later)
+ggplot() +
+    geom_sf(data = h_map) +
+    theme_void()
+```
+
+### Import the datasets
+
+```{r}
+#| output: false
+
+# read_csv2 for cvs with semicolon as separator
+
+# import tree road data
+df_trees <- read_csv2(here("datasets", "de_hh_up_strassenbaumkataster_EPSG_25832.csv"))
+
+# import soil sealing data
+df_soil_sealing <- read_csv2(here("datasets", "de_hh_up_versiegelungskarte_25m_raster_EPSG_25832.csv"))
+
+# import traffic volume data
+df_traffic_volume  <- read_csv2(here("datasets", "de_hh_up_kfz_temporaere_zaehlungen_EPSG_25832.csv"))
+
+# import depth to groundwater data
+df_depth <- read_csv2(here("datasets", "de_hh_up_grundwasserflurabstand_min_EPSG_25832.csv"))
+```
+
+The dataframes (tibble (`tbl`)) contain a geometry (`geom`) column, which is meaninglesse if kept them as dataframe.
+
+```{r}
+head(df_trees, 5)
+```
+
+```{r}
+class(df_trees)
+```
+
+The tibble is now converted into an sf object to allow spatial operations.
+
+```{r}
+trees_sf <- st_as_sf(df_trees, wkt = "geom", crs = 25832)
+soil_sealing_sf <- st_as_sf(df_soil_sealing, wkt = "geom", crs = 25832)
+traffic_volume_sf <- st_as_sf(df_traffic_volume, wkt = "geom", crs = 25832)
+depth_sf <- st_as_sf(df_depth, wkt = "geom", crs = 25832)
+```
+
+The sf object (simple features object) behaves the same as a dataframe, except that a "sticky" geometry column containing the coordinates is attached to the end of the dataframe.
+
+```{r}
+class(trees_sf)
+```
+
+It is evident that the object belongs to the simple features class which enables spatial intelligence.
+
+```{r}
+head(soil_sealing_sf, 3)
+head(traffic_volume_sf, 3)
+head(depth_sf, 3)
+```
+
+Since the datasets are very large, unnecessary columns are removed.
+
+**Soil sealing:**
+
+It should be mentioned that a 25x25 meter grid with a sealing value assigned to each quadrant does not exactly reflect the value that corresponds to a tree with a root system branching out in the ground, for example 4x4 meters. The sealing can be extremely heterogenous within a quadrant. However, considering the focus of the coursework, 25x25 meter grid can be seen as a useful proxy for the immediate surroundings of a tree.
+
+The soil sealing dataset contains many columns that are irrelevant for future calculations and are therefore removed. Only the geometry column is useful for later assignment of the sealing degree.
+
+```{r}
+# remove columns from soil_sealing_sf
+soil_sealing_sf <- soil_sealing_sf |>
+    select(
+        -`_fid`,
+        -versiegelungsgrad,
+        -flaeche,
+        -versiegelungsklasse,
+        -coordinate_reference_system
+    )
+```
+
+**Traffic volume:**
+
+The same procedure applies to the other two datasets.
+
+```{r}
+# remove columns from traffic_volume_sf
+traffic_volume_sf <- traffic_volume_sf |>
+    select(
+        -bezeichnung,
+        -dtvw_kfz,
+        -sv_anteil_dtvw,
+        -coordinate_reference_system
+    )
+```
+
+**Depth to groundwater:**
+
+```{r}
+# remove columns from depth_sf
+depth_sf <- depth_sf |>
+    select(
+        -`_fid`,
+        -titel,
+        -info_kontakt,
+        -stand_bearbeitung,
+        -coordinate_reference_system
+    )
+```
+
+### Selecting Rows
+
+The traffic volume dataset contains data collected over several years. The focus here is on the year 2024, as this is the most recent year for which data is collected.
+
+Furthermore, the dataset contains the traffic volume per counting station, specified by cardinal direction, via the `richtung` column. While some stations provide the total traffic volume (cross-section), others split the traffic in each cardinal direction individually. Only one of these states exist: either cross-section or data with cardinal directions. A single `zaehlstelle` cannot contain both types.
+
+Merging the data by grouping it by counter and then summing the individual values, duplicate assignments get prevented. At the end there is a single total traffic figure `total_aadt` for every station `zaehlstelle` for the respective year 2024.
+
+When a counting station with multiple counting points (`geom` points) is merged, the geometric center is taken as the point for that counting station.
+
+An excerpt for clarification:
+
+```{r}
+traffic_volume_sf |>
+    select(
+        zaehlstelle,
+        richtung,
+        jahr
+    ) |>
+    slice(166:173)
+```
+
+```{r}
+# filtering for the year 2024
+traffic_volume_cleaned_sf <- traffic_volume_sf |>
+    filter(jahr == 2024) |>
+    group_by(zaehlstelle) |>
+    summarise(
+        dtv_total = sum(
+            dtv_kfz, na.rm = TRUE
+        ),
+# setting new geom coordinates (center of points)
+        geom = st_centroid(st_union(geom))
+    ) |>
+    st_as_sf()
+```
+
+```{r}
+#| fig-cap: "The map is very far away, as the island in the upper left are included."
+ggplot() +
+    geom_sf(
+        data = h_map,
+        fill = "grey85",
+        color = "grey60"
+    ) +
+    geom_sf(
+        data = traffic_volume_cleaned_sf,
+        size = 0.01,
+        color = "black"
+    ) +
+    theme_void()
+```
+
+## Geodata Cleaning
+
+### Removing Islands
+
+One problem that becomes visible is the fact that the map (not the datasets) also contains `geometry` data for the official districts of Neuwerk, Scharhörn, and Nigehörn, which are actually islands. The datasets do not contain values for these islands, which is why their corresponding row entries must be removed. This also removes the geometric values of the islands.
+
+```{r}
+h_map |>
+    select(
+        bezirk_name,
+        stadtteil_name
+    ) |>
+    filter(stadtteil_name == "Neuwerk")
+
+# remove Neuwerk (Scharhörn and Nigehörn dont have separate rows)
+h_map <- h_map |>
+    filter(stadtteil_name != "Neuwerk")
+```
+
+Plotting the map again reveals that the islands are now gone, which is used for the remaining plots:
+
+```{r}
+#| fig-cap: "Neuwerk and the remaining islands are no longer displayed, making the map cleaner."
+ggplot() +
+    geom_sf(
+        data = h_map,
+        fill = "grey85",
+        color = "grey60"
+    ) +
+    geom_sf(
+        data = traffic_volume_cleaned_sf,
+        size = 0.01,
+        color = "black"
+    ) +
+    theme_void()
+```
+
+## Groundwater Key
+
+A closer look at the groundwater depth dataset reveals that the column `klasse_in_m_unter_gok` is divided into categorical intervals made up of characters:
+
+```{r}
+depth_sf |>
+    select(klasse_in_m_unter_gok) |>
+    slice(20:25)
+```
+
+To support this assumption, the unique values of the column are queried:
+
+```{r}
+depth_sf |>
+# pull selects only the vector
+# 'select()' also the geom colum as dataframe -> would return FALSE
+    pull(klasse_in_m_unter_gok) |>
+    unique()
+```
+
+In order to calculate the groundwater distance in meter, converting the individual characters into coninuous numerical values through the mean of the respective interval is needed. This is done by creating a mapping dataframe where one column acts as key to assign the numeric values to the character values:
+
+```{r}
+# create a dataframe that acts as a key
+key_depth <- data.frame(
+    character_category = c(
+        "Gewässerfläche",
+        "Grundwasserzehrung",
+        "0,0 bis 1,0",
+        "1,0 bis 2,0",
+        "2,0 bis 3,0",
+        "3,0 bis 4,0",
+        "4,0 bis 5,0",
+        "5,0 bis 7,0",
+        "7,0 bis 10,0",
+        "10,0 bis 15,0",
+        "15,0 bis 20,0",
+        "20,0 bis 25,0",
+        "25,0 bis 30,0",
+        "30,0 bis 50,0",
+        "50,0 bis 100,0"
+    ),
+# assign numeric values in the same row as the character
+    numeric_value = c(
+        0.0,
+        0.25,
+        0.5,
+        1.5,
+        2.5,
+        3.5,
+        4.5,
+        6.0,
+        8.5,
+        12.5,
+        17.5,
+        22.5,
+        27.5,
+        40.0,
+        75.0
+    )
+)
+```
+
+Display the table to clarify the concept:
+
+```{r}
+key_depth
+```
+
+A left join is now applied, which assigns the numerical values to the corresponding character classes:
+
+```{r}
+depth_num_sf <- depth_sf |>
+    left_join(
+        key_depth,
+        by = c("klasse_in_m_unter_gok" = "character_category")
+    )
+
+depth_num_sf |>
+    slice(20:25)
+```
+
+## Renaming / NA Cleaning / Filter
+
+### Renaming
+
+For better clarity, the column names are translated into English:
+
+```{r}
+# rename the trees dataset
+
+trees_sf <- trees_sf |>
+    rename(
+        treeid = baumid,
+        treenumber = baumnummer,
+        genus = gattung,
+        genus_latin = gattung_latein,
+        genus_german = gattung_deutsch,
+        species = art,
+        species_latin = art_latein,
+        species_german = art_deutsch,
+        variety = sorte,
+        variety_latin = sorte_latein,
+        variety_german = sorte_deutsch,
+        planting_year_portal = pflanzjahr_portal,
+        planting_year = pflanzjahr,
+        crown_diameter = kronendurchmesser,
+        crown_diameter_c = kronendurchmesser_z,
+        trunk_circumference = stammumfang,
+        trunk_circumference_c = stammumfang_z,
+        street = strasse,
+        house_number = hausnummer,
+        neighborhood_number = ortsteil_nr,
+        neighborhood = stadtteil,
+        district = bezirk,
+        data_prev_year = daten_aus_vorjahr
+    )
+
+head(trees_sf, 2)
+```
+
+```{r}
+# rename the other datasets columns
+
+depth_num_sf <- depth_num_sf |>
+    rename(class_in_m_below_ground_level = klasse_in_m_unter_gok)
+
+traffic_volume_cleaned_sf <- traffic_volume_cleaned_sf |>
+    rename(
+        counting_station = zaehlstelle,
+# aadt: annual average daily traffic
+        total_aadt = dtv_total
+    )
+
+soil_sealing_sf <- soil_sealing_sf |>
+    rename(sealed = versiegelt)
+```
+
+The `sealed` column in `soil_sealing_sf` is from the type `character`, which is checked by:
+
+```{r}
+soil_sealing_sf |>
+    pull(sealed) |>
+    is.character()
+```
+
+```{r}
+soil_sealing_sf |>
+    select(sealed) |>
+    head()
+```
+
+The column is converted into a `double`:
+
+```{r}
+soil_sealing_sf <- soil_sealing_sf |>
+# mutate() converts 'sealed'
+    mutate(sealed = as.numeric(sealed))
+```
+
+```{r}
+soil_sealing_sf |>
+    pull(sealed) |>
+    is.character()
+```
+
+```{r}
+soil_sealing_sf |>
+    select(sealed) |>
+    head()
+```
+
+### Data error correction
+
+Now, the datasets get checked wether any errors exist in the data. First, `trees_sf` is considered:
+
+The column `planting_year` is statistically summarized to identify any outliers and `NA` values:
+
+```{r}
+trees_sf |>
+    pull(planting_year) |>
+    summary()
+```
+
+Several things stand out:
+
+1.  It is shown that there are 835 trees that do not have values for `planting_year`, these will be removed. For further calculations, the `NA` values in the `crown_diameter`, `trunk_circumference`, `species_german`, `genus_german` columns are also deleted. The remaining `NA` values from other columns are irrelevant for the calculations and are therefore retained to avoid unnecessarily reducing the sample size.
+
+```{r}
+trees_sf |>
+    is.na() |>
+    sum()
+```
+
+```{r}
+trees_sf <- trees_sf |>
+    drop_na(
+        planting_year,
+        crown_diameter,
+        trunk_circumference,
+        species_german,
+        genus_german
+    )
+
+# check for na values
+
+trees_sf |>
+    is.na() |>
+    sum()
+```
+
+2.  Furthermore, the earliest `planting_year` is in year zero, which makes no logical sense. This assumption is reinforced when a filter is applied, filtering for trees with `planting_year` equal to 0. To eliminate further inconsistencies, all values less than 1800 are removed. (The condition `filter(planting_year >= 1800)` would also have removed the `NA` values of the `planting_year` column, but for illustrative purposes this was done separately beforehand.)
+
+```{r}
+# filter for values equal to 0
+trees_sf |>
+    filter(planting_year == 0) |>
+    nrow()
+
+# removes values less than 1800
+trees_sf <- trees_sf |>
+    filter(planting_year >= 1800)
+```
+
+3.  Looking at the maximum value, it becomes clear that `planting year` lies in the future (`2104`), which is not possible. To calculate a stable tree age, all `planting_year` values \> 2024 are removed.
+
+```{r}
+# remove values greater than 2024
+trees_sf <- trees_sf |>
+    filter(planting_year <= 2024)
+```
+
+When `summary()` is called again, it is visible that all problems have been fixed:
+
+```{r}
+trees_sf |>
+    pull(planting_year) |>
+    summary()
+```
+
+### Derivation of the Dependent Variable
+
+The question might arise as to why growth rate prediction should be used, and not simply the trunk circumference, since it is already contained in the dataset.
+
+Predicting `trunk_circumference` presents a problem: it is a cumulative measurement over the lifetime of a tree. A large `trunk_circumference` doesn't necessarily mean it's healthy or growing well under the given conditions. It simply indicates that the tree is old.
+
+Furthermore it is not possible to compare a young tree to an old one based solely on `trunk_circumference`. To make their growth health comparable the `trunk_circumference` gets divided by the tree's `standing_time`.
+
+$$
+\text{Growth Rate (cm/year)} = \frac{\text{Trunk Circumference (cm)}}{\text{Tree Standing Time (years)}}
+$$
+
+The year 2025 is chosen as the reference year for determining the standing time of the tree. The `standing_time` can therefore be determined as follows:
+
+$$
+\text{Tree Standing Time (years)} = 2025 - \text{Planting Year (Tree)}
+$$
+
+```{r}
+reference_year <- 2025
+
+# create tree age and growth rate columns
+trees_sf <- trees_sf |>
+    mutate(
+        standing_time = reference_year - planting_year,
+        growth_rate = trunk_circumference / standing_time
+    )
+```
+
+### Differentiating between standing time and biological age
+
+Based on an [official Senate inquiry](https://www.buergerschaft-hh.de/parldok/dokument/73365/auswahl_der_baumsorten_biodiversitaet_und_temperaturvertraeglichkeit_sollten_entscheidend_sein.pdf) in Hamburg, trees are typically transplanted at a biological age of 12 to 15 years with a trunk circumference between 18 and 25 centimeters. When the growth rate is applied to such trees (When they are on average already 12 to 15 years old but have only been in the ground for one year) the existing trunk circumference of over 15 centimeters is divided by a standing time of 1, even though the actual age is more than 10 years. This significantly distorts the `growth_rate` for trees with a `standing_time` of less than 15 years.
+
+![Excerpt from the 'Drucksache' 22/2160 dated November 20, 2020.](images/paste-5.png)
+
+Therefore, only trees with `standing_time >= 15` are included in the analysis, guaranteeing that the growth rate can serve as a proxy for site-specific vitality. This procedure removes approximately 11.5% of the trees from the original dataset (11.5% after `NA` values have already been cleaned). However, around 200,000 observations remain, which does not compromise the statistical significance.
+
+Filtering out trees with a standing time of less than 15 years is necessary to minimize the distortion caused by the initial planting size, since trees are planted with a trunk circumference if approximately 18-25cm. If trees with a initial planting size of less than 15 years are left in the dataset, the measurement will not reflect on-site growth, but rather a large portion of growth in nurseries or similar environments designed to guarantee optimal tree growth at a young age. However, it must be noted that this filtering introduces a survivorship bias. When olny trees are selected that survived at least 15 years, there are only these ones analyzed that successfully adapted to potential harsh environmental conditions in the nearby of a road.
+
+The error of the initial size befor planting at the road theoretically affects all trees but for theses ones with a standing time exceeding 15 years, the mathematical error is deluted enough to not infere the further calculations.
+
+This could be represented mathematically as follows:
+
+$$
+\text{Growth Rate (cm/year)} = \text{real Rate (cm/year)} + \underbrace{\frac{\text{planting trunk circumference (cm)}}{\text{standing time (years)}}}_{\text{growing rate error with} \frac{20 \text{years}}{x}}
+$$
+
+-   growin rate error for a tree standing 1 year: $\frac{20}{1} = 20 \text{cm/year}$
+
+-   growing rate error for a tree standing 15 years: $\frac{20}{15} = 1.33 \text{cm/year}$
+
+Disvision in the formula can be approximated as a growing rate error, which decreases over time.
+
+Assuming a planting of a tree with a biological age of 15 years and a an average trunk circumference of 20cm when planted, the threshold gets settled at 1.33cm growing rate error per year that descends rapidly for trees with a longer standing time, visualized in the graph below:
+
+```{r}
+#| fig-cap: "Visualization of the hyperbolic decay of the bias of the trunk circumference with $f(x) = 20 \\times \\frac{1}{x} = \\frac{20}{x}$."
+rectangle_box_red <- data.frame(
+    xmin = c(1),
+    xmax = c(15),
+    ymin = c(0),
+    ymax = c(20)
+)
+
+rectangle_box_green <- data.frame(
+    xmin = c(15),
+    xmax = c(50),
+    ymin = c(0),
+    ymax = c(20)
+)
+
+ggplot() +
+    geom_function(
+        fun = function(x) 20/x
+    ) +
+    geom_hline(
+        yintercept = 1.33,
+        color = "black",
+        linetype = "dashed"
+    ) +
+    geom_vline(
+        xintercept = 15,
+        color = "black",
+        linetype = "dashed"
+    ) +
+    geom_rect(
+        data = rectangle_box_red,
+        aes(
+            xmin = xmin,
+            xmax = xmax,
+            ymin = ymin,
+            ymax = ymax
+        ),
+        fill = "red",
+        alpha = 0.2
+    ) +
+    geom_rect(
+        data = rectangle_box_green,
+        aes(
+            xmin = xmin,
+            xmax = xmax,
+            ymin = ymin,
+            ymax = ymax
+        ),
+        fill = "green",
+        alpha = 0.2
+    ) +
+    xlim(1, 50) +
+    labs(
+        x = "standing time in years",
+        y = "growing rate error in cm/year"
+    ) +
+    theme_minimal()
+```
+
+The square loss, which forms the basis for the subsequent regression, is susceptible to outliers because these are disproportionately penalized in the model. When the error is squared in the square loss calculation, these disproportionately large errors pull the regression line in that direction. To prevent this tilting for impossible values, various values that make no physical sense and generate a large square loss are filtered out.
+
+This is particularly important for the model to accurately represent the expected value $E(Y | X)$. If the model predicts the average value of a potential group of trees that have the same $X$ value, the outlier will skew the assumed normal distribution of this cross-sectional group in one direction.
+
+```{r}
+trees_sf <- trees_sf |>
+    filter(
+# only trees standing more than 14 years
+        standing_time >= 15,
+# exclude impossible growth rates
+        growth_rate < 8
+    )
+```
+
+All other relevant numerical columns are checked for inconsistencies:
+
+```{r}
+trees_sf |>
+    select(
+        standing_time,
+        trunk_circumference,
+        crown_diameter,
+        growth_rate
+    ) |>
+    summary()
+```
+
+It becomes apparent that there are trees with a `crown_diameter` and `trunk_circumference` of 0cm, which is not possible. These are additionally removed from the dataset:
+
+```{r}
+trees_sf <- trees_sf |>
+    filter(
+        trunk_circumference >= 20,
+        crown_diameter > 0
+    )
+```
+
+The columns are being checked again:
+
+```{r}
+trees_sf |>
+    select(
+        standing_time,
+        trunk_circumference,
+        crown_diameter,
+        growth_rate
+    ) |>
+    summary()
+```
+
+### Spatial Joins
+
+Vehicle exhaust from heavily trafficked roadss affects tree growth. This is illustrated in the graph below, which uses annual average daily traffic data recorded at each available measuring station.
+
+```{r}
+#| fig-cap: "Annual Average Daily Traffic (AADT) volume (the number of cars in absolute numbers) at monitoring stations."
+
+# create a polygon out of a point
+radius_300 <- st_buffer(traffic_volume_cleaned_sf, dist = 300)
+
+ggplot() +
+    geom_sf(
+        data = h_map,
+        fill = "white"
+    ) +
+    geom_sf(
+        data = radius_300,
+        aes(
+            fill = total_aadt
+        ),
+        alpha = 0.8
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "traffic volume",
+        direction = -1
+    ) +
+    theme_void()
+```
+
+The graphic shows how many cars were counted per day at each measuring station. Since traffic flow data is not measured along the road but only at a single point, a radius of 300 meters is drawn around each measuring station. Because not all areas of Hamburg are covered by a measuring station, only those trees located near a measuring station are considered.
+
+If it were assumed that all trees were assigned to the nearest measuring station, the result would be distorted, as the pollutants, which are approached at a measuring station by the volume of traffic, would no longer affect a tree in a peripheral are, for example.
+
+Therefore zones are drawn around the available measuring stations, and only those trees that fall within these zones are considered in the analysis. This created zone is intended to mark an are where trees are affected by pollutants from cars.
+
+However, it should be critically examined that a tree in the immediate vicinity of a traffic counting station receives the same traffic value as a tree that can be up to 300 meters away. Due to larger radius, trees in less frequented areas are consequently classified as potentially heavily impacted. This underestimates the true negative effect of traffic.
+
+```{r}
+#| fig-cap: "Detail view of 300m traffic influence buffers and tree locations."
+ggplot() +
+    geom_sf(
+        data = h_map,
+        fill = "white"
+    ) +
+    geom_sf(
+        data = radius_300,
+        aes(
+            fill = total_aadt
+        ),
+        alpha = 0.4
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "traffic volume",
+        direction = -1
+    ) +
+    geom_sf(
+        data = trees_sf,
+        color = "darkgreen",
+        size = 0.3,
+        alpha = 0.45
+    ) +
+    theme_void() +
+    coord_sf(
+        xlim = c(562500, 567500),
+        ylim = c(5919500, 5924500)
+    )
+```
+
+The plot illustrates in a zoomed-in view, that only trees located within a 300-meter radius of a measuring station are included.
+
+The graphic showing buffer zones visualizes the radius around each counting station within which vehicle exhaust fumes are expected to influence tree growth and, consequently, the tree growth rate. The trees that fall within each of these geographical zones must be assigned to them. This is achieved using an inner left join, which includes only those trees geogrphically located within the buffer zone in the new dataset. All other trees are ignored. This is done so that the respective `total_aadt` value can the be assigned to these trees.
+
+![Several trees are located within multiple buffer zones.](images/paste-6.png)
+
+Because trees can be located within multiple buffer zones, and therefore multiple duplicates of one tree in the dataset are created, only the entry containing the highest `total_aadt` value is kept.
+
+```{r}
+traffic_trees_sf <- trees_sf |>
+    st_join(
+        radius_300,
+        left = FALSE
+    )
+```
+
+An inner spatial join through the two `geom` variables of the respective datasets was applied here due to the 300-meter radius (`left = FALSE`), which significantly reduces the sample size. This removes a large portion of the population but ensures that each observation in the new dataset has an empirically supported traffic volume value, thus preventing the analysis from being distorted by missing values in uncounted areas.
+
+```{r}
+unique_traffic_trees_sf <- traffic_trees_sf |>
+    group_by(treeid) |>
+# only keep the largest value
+    slice_max(
+        total_aadt,
+        n = 1,
+        with_ties = FALSE
+    ) |>
+    ungroup()
+
+```
+
+```{r}
+#| fig-cap: "Visualization after the inner join. Only those trees located in the bufer zones were included. "
+ggplot() +
+    geom_sf(
+        data = h_map,
+        fill = "white"
+    ) +
+    geom_sf(
+        data = radius_300,
+        aes(
+            fill = total_aadt
+        ),
+        alpha = 0.4
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "traffic volume",
+        direction = -1
+    ) +
+    geom_sf(
+        data = unique_traffic_trees_sf,
+        color = "darkgreen",
+        size = 0.3,
+        alpha = 0.45
+    ) +
+    theme_void() +
+    coord_sf(
+        xlim = c(562500, 567500),
+        ylim = c(5919500, 5924500)
+    )
+```
+
+```{r}
+# check the length of unique trees in the original dataset
+trees_sf |>
+    pull(treeid) |>
+    unique() |>
+    length()
+
+#check the number of rows in the new data set
+traffic_trees_sf |>
+    pull(treeid) |>
+    length()
+
+# check the number of unique values
+traffic_trees_sf |>
+    pull(treeid) |>
+    unique() |>
+    length()
+
+# cross check the number in the adjusted dataset
+unique_traffic_trees_sf |>
+    pull(treeid) |>
+    length()
+unique_traffic_trees_sf |>
+    pull(treeid) |>
+    unique() |>
+    length()
+```
+
+After retaining the trees that fit the grid, the geographic groundwater level and soil sealing are assigned to each tree. This is done through a further left spatial join. Now there is a single dataset containing all the important information.
+
+```{r}
+analysis_data <- unique_traffic_trees_sf |>
+    st_join(soil_sealing_sf) |>
+    st_join(depth_num_sf)
+```
+
+```{r}
+#| fig-cap: "Map of filtered trees."
+ggplot() +
+    geom_sf(
+        data = h_map,
+        fill = "white"
+    ) +
+    geom_sf(
+        data = analysis_data,
+        color = "darkgreen",
+        size = 0.3,
+        alpha = 0.45
+    ) +
+    theme_void()
+```
+
+```{r}
+# drop geomety for further calculations
+analysis_data <- analysis_data |>
+    st_drop_geometry()
+```
+
+# Exploration
+
+## Univariate & Bivariate Visuals
+
+The dependent variable `growth_rate` is now visualized in a histogram. It represents the adjusted population of approximately 200,000 street trees with a lifespan of 15 years or more, whereby trees with a standing time of less than 15 years and extreme outliers have been removed.
+
+The plot provides an overview of how much a tree in Hamburg increases in trunk circumference on average per year.
+
+```{r}
+#| fig-cap: "Distribution of average annual growth rates for established roadside trees in Hamburg."
+ggplot() +
+    geom_histogram(
+        data = trees_sf,
+        aes(x = growth_rate),
+        bins = 100,
+        fill = "darkgreen",
+        color = "white"
+    ) +
+    theme_minimal() +
+    labs(
+        x = "cm/year",
+        y = "number of trees"
+    )
+```
+
+The distribution is not perfectly symmetrical and exhibits a slight right skewness. The median is graphically emphasized by the center of distribution that lies between 2 and 3.
+
+Since growth rate depends not only on environmental factors, the variance between different tree genus species must be broken down, as different species grow at different rates. To determine wether the variance observed in the histogram is caused by the differences between tree species, the data are divided into the 10 most common streettree genera in Hamburg.
+
+```{r}
+most_genus <- trees_sf |>
+    st_drop_geometry() |>
+    count(genus, sort = TRUE) |>
+    slice_head(n = 10) |>
+    pull(genus)
+```
+
+```{r}
+#| fig-cap: "Comparison of the ten most frequent roadside tree genera in Hamburg, sorted by their growth rate."
+library(ggridges)
+
+plot_ridges <- trees_sf |>
+    filter(genus %in% most_genus) |>
+# sorting genus categories based on its values
+    mutate(genus = fct_reorder(
+        genus,
+        growth_rate
+    )
+    )
+
+ggplot() +
+    geom_density_ridges(
+        data = plot_ridges,
+        aes(
+            y = genus,
+            x = growth_rate,
+            fill = genus
+        ),
+        scale = 1.9,
+        rel_min_height = 0.06,
+        quantile_lines = TRUE,
+        color = "white",
+        quantiles = 2
+    ) +
+    scale_fill_viridis_d(
+        option = "mako",
+        direction = -1
+    ) +
+    coord_cartesian(xlim = c(0, 6)) +
+    labs(
+        y = NULL,
+        x = "growth rate in cm/year",
+        title = ""
+    ) +
+    theme_minimal() +
+    theme(legend.position = "none")
+```
+
+The density ridgeline plot shows the distribution of the growth rates of the 10 most common street trees in Hamburg, with genera sorted by median growth rate. The differences in growth rates are clearly visible.
+
+While the ridge plot represents the growth potential, it cannot depict the temporal dimension. To ensure that the growth rate, which is the average over the tree's entire lifespan, can be applied to all age stages of a tree, thus assuming linearity, the underlying components circumference and time are analyzed in relation to one another.
+
+```{r}
+#| fig-cap: "2D histogram of trunk circumference versus standing time. The bins indicate, via their color, the number of observations that fall into the bin."
+ggplot() +
+    geom_bin2d(
+        data = trees_sf,
+        aes(
+            x = standing_time,
+            y = trunk_circumference
+        ),
+        bins = 100
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "count"
+    ) +
+    labs(
+        y = "trunk circumference in cm",
+        x = "standing time in years"
+    ) +
+    theme_minimal()
+```
+
+## Correlation Matrix
+
+Next, a correlation matrix is created to find out how the variables interact with each other, in order to identify potential multicollinearity between the independent variables, preventing the distortion of the coefficient estimates.
+
+```{r}
+#| fig-cap: "Correlation matrix of the observed variables."
+#| warning: false
+library(ggcorrplot)
+
+corr_data <- analysis_data |>
+  select(
+    growth_rate,
+    standing_time,
+    total_aadt,
+    sealed,
+    numeric_value
+  )
+
+corr_matrix <- cor(
+    corr_data,
+    use = "complete.obs"
+)
+
+ggcorrplot(
+    corr_matrix,
+    lab = TRUE,        
+    ggtheme = theme_minimal()
+)
+```
+
+A negative correlation can be observed between the `standing_time` of a tree and the `growth_rate`, suggesting that trees with a higher `standing_time` grow more slowly than trees with a smaller `standing_time`.
+
+Furthermore there are no strong correlations between the independent variables, thus ruling out multicollinearity.
+
+## Maps
+
+To understand how the environmental factors influencing growth are distributed, the degree of soil sealing is visualized on a map. The pressure exerted on the growth of roadside trees can be effectively represented by soil sealing, as this affects water infiltration and root respiration.
+
+```{r}
+#| fig-cap: "Spatial distribution of soil sealing degree in Hamburg."
+ggplot() +
+    geom_sf(
+        data = h_map,
+        fill = "white"
+    ) +
+    geom_sf(
+        data = soil_sealing_sf,
+        aes(
+            fill = sealed
+        ),
+        color = NA
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        direction = -1,
+        name = "sealing in %"
+    ) +
+    theme_void()
+```
+
+The map shows a gradient from highly sealed ares in the city center to less developed areas in the surrounding regions. It is evident that densely sealed areas occur in industrial areas such as the Port of Hamburg.
+
+In contrast, the next map shows access to groundwater at various locations in Hamburg. A color scale illustrates the distance to the groundwater at each location. This is an important factor for tree growth, especially during dry periods.
+
+```{r}
+#| fig-cap: "Map of depth to groundwater in meter dataset."
+ggplot() +
+    geom_sf(
+        data = depth_num_sf,
+        aes(
+            fill = numeric_value
+        ),
+        color = NA
+    ) +
+    scale_fill_viridis_c(
+        option = "mako",
+        direction = -1,
+        name = "depth to gw"
+    ) +
+    theme_void()
+```
+
+Areas with lighter colors (groundwater is close to the ground) offer the more opportunities for its roots to access water.
+
+Since the groundwater data is static data without a time frame reference, different water levels at different times of the year cannot be differentiated.
+
+The final map shows the aggregated context of the average growth rate of trees in relation to the respective district of Hamburg. This illustrates the vitality of street trees in Hmaburg on a macro scale.
+
+```{r}
+avg_growth_rate <- trees_sf |>
+    st_drop_geometry() |>
+    group_by(neighborhood) |>
+    summarise(
+        avg_growth = mean(growth_rate, na.rm = TRUE)
+    )
+head(avg_growth_rate, 10)
+```
+
+```{r}
+avg_growth_map <- h_map |>
+    left_join(
+        avg_growth_rate,
+        by = c("stadtteil_name" = "neighborhood")
+    )
+```
+
+```{r}
+#| fig-cap: "Average tree growth by administrative neighborhood."
+ggplot() +
+    geom_sf(
+        data = avg_growth_map,
+        aes(fill = avg_growth),
+        color = "white",
+        size = 0.1
+    ) +
+    scale_fill_viridis_c(
+        option = "viridis",
+        name = "average growth in cm/year"
+    ) +
+    theme_void()
+```
+
+The grey ares (e.g. Waltershof, Steinwerder) represent the industrial Port of Hamburg zone, where public street tree data is unavailable.
+
+# Model 1 and 2
+
+## Model 1 / Linear Regression
+
+### Simple Linear Regression
+
+A simple linear regression is now performed, where `trunk_circumference` is predicted using `standing_time`.
+
+```{r}
+slr_standing_time_trunk_circumference <- lm(
+    data = analysis_data,
+    trunk_circumference ~ standing_time
+)
+```
+
+```{r}
+summary(slr_standing_time_trunk_circumference)
+```
+
+This model predicts that older trees have a larger trunk circumference. This is supported by the high $R^2$ value of approximately 0.62. This biological fact accordingly explains about 62% of the total variance in trunk circumference, since trees can no longer shrink.
+
+To better illustrate the prediction accuracy, one can also look at the Root Mean Squared Error ($RMSE$), which represents the average deviation of the predicted `trunk_circumference` from the actually observed values. Furthermore, analyzing the Mean Absolute Error ($MAE$) is also useful, as it represents the average of the absolute residual values. $MAE$ may be easier to interpret because, as mentioned earlier, the squaring prevents outliers from being overemphasized.
+
+Since `summary()` does not contain the $MAE$, a small calculation is necessary:
+
+```{r}
+library(broom)
+
+# calculate the MAE for slr_standing_time_trunk_circumference
+MAE_1 <- slr_standing_time_trunk_circumference |>
+    residuals() |>
+    abs() |>
+    mean()
+
+MAE_1
+
+# calculate the RMSE for slr_standing_time_trunk_circumference
+RMSE_1 <- slr_standing_time_trunk_circumference |>
+    residuals() |>
+# lambda function for squared calculation
+    (function(x) x^2)() |>
+    mean() |>
+    sqrt()
+
+# calculate R^2 for slr_standing_time_trunk_circumference
+R2_1 <- slr_standing_time_trunk_circumference |>
+# glace() makes R2 accessible
+    glance() |>
+    pull(r.squared)
+```
+
+```{r}
+#| fig-cap: "Linear regression model with `standing_time`, which explains the `trunk_circumference`."
+coef_slr_tc <- coef(slr_standing_time_trunk_circumference)
+
+ggplot() +
+    geom_bin2d(
+        data = analysis_data,
+        aes(
+            x = standing_time,
+            y = trunk_circumference
+        ),
+        bins = 100
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "count"
+    ) +
+    geom_abline(
+        intercept = coef_slr_tc[1],
+        slope = coef_slr_tc[2],
+        color = "red"
+    ) +
+    labs(
+        y = "trunk circumference in cm",
+        x = "standing time in years"
+    ) +
+    theme_minimal()
+```
+
+Now `growth_rate` is predicted using `standing_time`.
+
+```{r}
+slr_standing_time_growth_rate <- lm(
+    data = analysis_data,
+    growth_rate ~ standing_time
+)
+```
+
+```{r}
+summary(slr_standing_time_growth_rate)
+```
+
+```{r}
+# calculate the MAE for slr_standing_time_growth_rate
+MAE_2 <- slr_standing_time_growth_rate |>
+    residuals() |>
+    abs() |>
+    mean()
+
+MAE_2
+
+# calculate the RMSE for slr_standing_time_growth_rate
+RMSE_2 <- slr_standing_time_growth_rate |>
+    residuals() |>
+# lambda function for squared calculation
+    (function(x) x^2)() |>
+    mean() |>
+    sqrt()
+
+# calculate R^2 for slr_standing_time_growth_rate
+R2_2 <- slr_standing_time_growth_rate |>
+# glace() makes R2 accessible
+    glance() |>
+    pull(r.squared)
+```
+
+It is evident that older trees grow more slowly than younger ones. $R^2$ is significantly smaller in this case, with a value of approximately 0.175. Because the aging process is better represented, this model more clearly demonstrates that the age of the tree, or its standing time, is not the only variable influencing the rate of tree growth. Since there are many factors that can affect the rate of tree growth, standing time only explains approximately 17.5% of the variance in the growth rate.
+A small $R^2$ value does not necessarily indicate a bad model. In this case, it suggests that there is further unexplained variance that cannot be explained by this input alone. The calculated $RMSE$ for a `growth_rate` of 0.79cm per year indicates that the standard deviation of the errors from the regression line averages 0.79cm. The $MAE$ is significantly smaller, at approximately 0.585, suggesting that outliers still influence the model and thus drive up the $RMSE$.
+
+```{r}
+#| fig-cap: "Linear regression model with `standing_time`, which explains the `growth_rate`."
+coef_slr_gr <- coef(slr_standing_time_growth_rate)
+
+p_slr <- ggplot() +
+    geom_bin2d(
+        data = analysis_data,
+        aes(
+            x = standing_time,
+            y = growth_rate
+        ),
+        bins = 100
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "count"
+    ) +
+    geom_abline(
+        intercept = coef_slr_gr[1],
+        slope = coef_slr_gr[2],
+        color = "red"
+    ) +
+    labs(
+        y = "growth rate in cm/year",
+        x = "standing time in years"
+    ) +
+    theme_minimal()
+p_slr
+```
+
+The growth rate decreases, which is also clearly illustrated by the plot.
+
+### Multivariate Regression
+
+The linear regression model is now extended to include environmental factors. The model attempts to explain the `growth_rate` using traffic volume (`total_aadt`), sealing (`sealed`), standing time (`standing_time`), and groundwater depth (`numeric_value`).
+
+```{r}
+model_standing_time_total <- lm(
+    data = analysis_data,
+    growth_rate ~ standing_time + total_aadt + sealed + numeric_value
+)
+```
+
+```{r}
+summary(model_standing_time_total)
+```
+
+```{r}
+# calculate the MAE for model_standing_time_total
+MAE_3 <- model_standing_time_total |>
+    residuals() |>
+    abs() |>
+    mean()
+
+MAE_3
+
+# calculate the RMSE for model_standing_time_total
+RMSE_3 <- model_standing_time_total |>
+    residuals() |>
+# lambda function for squared calculation
+    (function(x) x^2)() |>
+    mean() |>
+    sqrt()
+
+# calculate R^2 for model_standing_time_total
+R2_3 <- model_standing_time_total |>
+# glace() makes R2 accessible
+    glance() |>
+    pull(r.squared)
+```
+
+It can be seen that, for examle, with each additional percentage point of sealing, the growth rate decreases by -0.001372. The sealing factor is highly significant here, with a p-value of 2.04e-12. However, this cannot be said of the traffic volume. With a p-value of 0.554, it is not significant, suggesting that this variable has no statistically significant influence. The lack of statistical significance of `total_aadt` confirms the previously expressed methodological criticism of the application of a 300 meter radius. The insignificance of the traffic volume therefore does not indicate that traffic is harmless, but rather is an indicator that the radius was chosen too coarsely.
+
+```{r}
+most_genus_latin <- analysis_data |>
+    count(
+        genus_latin,
+        sort = TRUE
+    ) |>
+    slice_head(n = 10) |>
+    pull(genus_latin)
+
+analysis_data_factor <- analysis_data |>
+    filter(genus_latin %in% most_genus_latin) |>
+    mutate(genus_latin = as.factor(genus_latin))
+```
+
+```{r}
+model_standing_time_factor <- lm(
+    data = analysis_data_factor,
+    growth_rate ~ standing_time + total_aadt + sealed + numeric_value + genus_latin
+)
+```
+
+```{r}
+summary(model_standing_time_factor)
+```
+
+```{r}
+# calculate the MAE for model_standing_time_factor
+MAE_4 <- model_standing_time_factor |>
+    residuals() |>
+    abs() |>
+    mean()
+
+MAE_4
+
+# calculate the RMSE for model_standing_time_factor
+RMSE_4 <- model_standing_time_factor |>
+    residuals() |>
+# lambda function for squared calculation
+    (function(x) x^2)() |>
+    mean() |>
+    sqrt()
+
+# calculate R^2 for model_standing_time_factor
+R2_4 <- model_standing_time_factor |>
+# glace() makes R2 accessible
+    glance() |>
+    pull(r.squared)
+```
+
+When the model is extended to include the `genus` of the tree, it becomes apparent that the omitted variable bias distorted the previous analysis results. It can be assumed that urban planners actively position resilient and fast growing tree species at high-traffic locations, which, in the previous model, masked the negative effects of traffic bo overshadowing other species. It is quite possible that reducing the radius will further increase the negative impact of the traffic volume.
+
+A coefficient plot is created to better visualize the coefficients, with the corresponding 95% confidence interval given for each coefficient.
+
+```{r}
+#| fig-cap: "Coefficient plot of the linear regression model predicting growth rate."
+
+tidy_model <- tidy(
+    model_standing_time_factor,
+    conf.int = TRUE
+)
+
+relevant_vars <- tidy_model |> 
+    filter(term %in% c("standing_time", "total_aadt", "sealed", "numeric_value"))
+
+ggplot(
+    relevant_vars,
+    aes(
+        x = estimate,
+        y = term
+        )
+    ) +
+    geom_point(size = 3) +
+    geom_text(
+        aes(label = signif(estimate, 3)),
+        vjust = -2,
+        size = 4,
+        color = "blue"
+    ) +
+    geom_errorbar(
+        aes(
+            xmin = conf.low,
+            xmax = conf.high
+        ),
+        width = 0.2
+    ) +
+    geom_vline(
+        xintercept = 0,
+        linetype = "dashed",
+        color = "red"
+    ) +
+    labs(
+        x = "estimate",
+        y = "environmental factor"
+    ) +
+    theme_minimal()
+```
+
+Due to the absolute value scale and the different units of measurement for the environmental factors, the coefficient for `total_aadt` is difficult to discern. To make the effect of traffic volume clearer, a new column is added to the data table, which measures traffic in units of five thousand.
+
+Thus, the subsequently calculated $\beta$ coefficient of `total_aadt` can be better compared with the different scales of the other variables, such as percentage (`sealed` for soil sealing). The marginal effect of the original $\beta$, which attempts to model the impact of a car on a tree, is made more tangible by the scaled $\beta$ now indicating how 5000 cars affect the `growth_rate`.
+
+```{r}
+analysis_data_5k <- analysis_data |>
+    mutate(
+        traffic_scaled = total_aadt / 5000
+    )
+
+model_standing_time_factor_5k <- lm(
+    data = analysis_data_5k,
+    growth_rate ~ standing_time + traffic_scaled + sealed + numeric_value + genus_latin
+)
+
+# original model
+tidy(model_standing_time_factor, conf.int = TRUE) |>
+  filter(term %in% c("standing_time", "total_aadt", "sealed", "numeric_value"))
+
+# scaled model
+tidy(model_standing_time_factor_5k, conf.int = TRUE) |>
+  filter(term %in% c("standing_time", "traffic_scaled", "sealed", "numeric_value"))
+```
+
+It becomes apparent that $R^2$, $RMSE$, $MAE$ and the p-value did not change due to scaling, indicating that scaling only improved the readability.
+
+```{r}
+#| fig-cap: "Adjusted coefficient plot of the linear regression model predicting growth rate."
+tidy_model_5k <- tidy(
+    model_standing_time_factor_5k,
+    conf.int = TRUE
+)
+
+relevant_vars_5k <- tidy_model_5k |> 
+    filter(term %in% c("standing_time", "traffic_scaled", "sealed", "numeric_value"))
+
+ggplot(
+    relevant_vars_5k,
+    aes(
+        x = estimate,
+        y = term
+    )
+    ) +
+    geom_point(size = 3) +
+    geom_text(
+        aes(label = signif(estimate, 3)),
+        vjust = -2,
+        size = 4,
+        color = "blue"
+    ) +
+    geom_errorbar(
+        aes(
+            xmin = conf.low,
+            xmax = conf.high
+        ),
+        width = 0.2
+    ) +
+    geom_vline(
+        xintercept = 0,
+        linetype = "dashed",
+        color = "red"
+    ) +
+    labs(
+        x = "estimate",
+        y = "environmental factor"
+    ) +
+    theme_minimal()
+```
+
+It is noticeable that the confidence intervals for `standing_time` and `sealed` are relatively narrow, which suggests a low unvertainty about the estimate of the coefficients.
+
+## Model 2 / Tree Regression
+
+Linear regression models assume a golbal trend that extends across the entire dataset. Regression trees are a non-parametric method used to model any non-linearities and interactions.
+
+### First Model
+
+The `rpart()` package, which can be used to model regression trees, provides initial parameters with a predefined complexity paramter (`cp = 0.01`) of 0.01. This prevents excessive overfitting by creating a bound, ensuring that each split improves the model by a certain amount.
+
+```{r}
+#| fig-cap: "Regression tree of the base model."
+library(rpart)
+library(rpart.plot)
+
+# base model
+model_tree_base <- rpart(
+    data = analysis_data_factor,
+    growth_rate ~ standing_time + total_aadt + sealed + numeric_value + genus_latin,
+    method = "anova"
+)
+
+prp(
+    model_tree_base,
+    digits = -3,
+    extra = 1,
+    box.palette = "auto",
+    varlen = 0
+)
+```
+
+Because the tree is relatively small, the influence of variables such as traffic volume (`total_aadt`) or soil sealing (`sealed`) cannot be shown in the plot, as these are more environmental factors that do not have as strong an influence as `standing_time` or `genus`.
+
+```{r}
+model_tree_base$variable.importance
+```
+
+The analysis of the `variable.importance` reveals that `standing_time` and `genus` are the main variables that reduce the variance of the model. Although only `standing_time` and `genus` were used in the tree construction, as can be seen in `printcp(model_tree_base)`, the other variables also have importance, even if it appears marginal.
+
+```{r}
+printcp(model_tree_base)
+```
+
+```{r}
+#| output: false
+library(caret)
+```
+
+```{r}
+prediction_base <- predict(
+    model_tree_base,
+    newdata = analysis_data_factor
+    )
+
+tree_base_metrics <- postResample(
+    pred = prediction_base,
+    obs = analysis_data_factor$growth_rate
+    )
+
+tree_base_metrics
+```
+
+As can be seen in the output, $R^2$ in this model is approximately 0.35, meaning that this relatively small tree already explains 35% of the variance in `growth_rate` for this large dataset. However, the question arises wether this tree is too small or wether it was pruned too early.
+
+```{r}
+#| fig-cap: "Complexity paramter plot of the base model."
+plotcp(model_tree_base)
+```
+
+The marginal yield of the error correction remains relatively high even as the `CP` value decreases. A larger tree structure should be created to verify this.
+
+### Second Model
+
+The complexity paramter `CP` is reduced in the next step to determine wether other environmental factors become more significant after deeper branching. A new tree is created with a `CP` value of `0.0009`.
+
+```{r}
+model_tree_big <- rpart(
+    data = analysis_data_factor,
+    growth_rate ~ standing_time + total_aadt + sealed + numeric_value + genus_latin,
+    method = "anova",
+    control = rpart.control(
+        cp = 0.0009
+    )
+)
+```
+
+```{r}
+model_tree_big$variable.importance
+```
+
+The output of the `variable.importance` table shows that, for example, `total_aadt` now plays a more important role relative to `standing_time` than before.
+
+```{r}
+prediction_big <- predict(
+    model_tree_big,
+    newdata = analysis_data_factor
+    )
+
+tree_big_metrics <- postResample(
+    pred = prediction_big,
+    obs = analysis_data_factor$growth_rate
+    )
+
+tree_big_metrics
+```
+
+An increase in $R^2$ to approximately 0.45 is noticeable, although this can more likely be explained by potential overfitting.
+
+```{r}
+#| fig-cap: "Complexity paramter plot of the big model."
+plotcp(model_tree_big)
+```
+
+To determine the optimal `CP` value, striking a balance between excessive complexity (which carries the risk of overfitting) and the model's predicitve power, the relative error is analyzed. Because the tree is very large, the marginal yield of the error correction diverges towards zero. A point at which the error correction is still sufficient is a `CP` value of `0.002`.
+
+### Third Model
+
+```{r}
+#| fig-cap: "Regression tree of the final model."
+model_tree_final <- rpart(
+    data = analysis_data_factor,
+    growth_rate ~ standing_time + total_aadt + sealed + numeric_value + genus_latin,
+    method = "anova",
+    control = rpart.control(
+        cp = 0.002
+    )
+)
+```
+
+```{r}
+model_tree_final$variable.importance
+```
+
+```{r}
+#| fig-cap: "Complexity paramter plot of the final model."
+printcp(model_tree_final)
+```
+
+While the base model only `standing_time` and `genus` contributed to the construction of the tree, now all variables were used for tree construction.
+
+```{r}
+prediction_final <- predict(
+    model_tree_final,
+    newdata = analysis_data_factor
+    )
+
+tree_final_metrics <- postResample(
+    pred = prediction_final,
+    obs = analysis_data_factor$growth_rate
+    )
+
+tree_final_metrics
+```
+
+$R^2$ is 0.4, which is an improvement over the base model, although only the statistically most important splits were kept.
+
+```{r}
+plotcp(model_tree_final)
+```
+
+```{r}
+prp(
+    model_tree_final,
+    digits = -3,
+    extra = 1,
+    box.palette = "auto"
+)
+```
+
+# Feature Engineering
+
+## Log Transformation
+
+Tree relationship between tree growth (`growth_rate`) and time (`standing_time`) rarely follows a linea relationship over the years. It can be observed that trees grow faster when they are young and that this growth slows down with age. The log transformation can be applied to the feature `standing_time`, resuting in `log_standing_time` to represent this non linearity. Linearization attempts to better illustrate the curved relationship between `growth_rate` and `standing_time`.
+
+If the raw data were taken, the model would produce biased results and generate large error terms. Logarithmic linearization expands the clustered observations of the younger trees and compresses the sparse observations of the older trees.
+
+
+```{r}
+analysis_data_log <- analysis_data_factor |>
+  mutate(log_standing_time = log(standing_time))
+```
+
+### Regressiom
+
+```{r}
+model_standing_time_log <- lm(
+    data = analysis_data_log,
+    growth_rate ~ log_standing_time + total_aadt +
+        sealed + numeric_value + genus_latin
+)
+```
+
+```{r}
+summary(model_standing_time_log)
+```
+
+The log-transformed model explains approximately 3% more of the variance than the linear model. This may indicate non-linearity in the `growth_rate` of trees. The linear model attempts to draw a straight line trough a curved data distribution, while the log transformation linearizes this distribution.
+
+```{r}
+# calculate the MAE for model_standing_time_log
+MAE_5 <- model_standing_time_log |>
+    residuals() |>
+    abs() |>
+    mean()
+
+MAE_5
+
+# calculate the RMSE for model_standing_time_log
+RMSE_5 <- model_standing_time_log |>
+    residuals() |>
+# lambda function for squared calculation
+    (function(x) x^2)() |>
+    mean() |>
+    sqrt()
+
+# calculate R^2 for model_standing_time_log
+R2_5 <- model_standing_time_log |>
+# glace() makes R2 accessible
+    glance() |>
+    pull(r.squared)
+```
+
+```{r}
+coef_slr_gr_log <- coef(model_standing_time_log)
+```
+
+```{r}
+#| fig-cap: "Linear regression model with the log standing_time, which explains the growth_rate."
+p_slr_log <- ggplot() +
+    geom_bin2d(
+        data = analysis_data_log,
+        aes(
+            x = log_standing_time,
+            y = growth_rate
+        ),
+        bins = 100
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "count"
+    ) +
+    geom_abline(
+        intercept = coef_slr_gr_log[1],
+        slope = coef_slr_gr_log[2],
+        color = "red"
+    ) +
+    labs(
+        y = "growth rate in cm/year",
+        x = "logarithm of standing time (ln)"
+    ) +
+    theme_minimal()
+
+p_slr_log
+```
+
+```{r}
+# create temporary untransformed model for comparison
+slr2_standing_time_growth_rate <- lm(
+    data = analysis_data_factor,
+    growth_rate ~ standing_time
+)
+
+coef2_slr_gr <- coef(slr2_standing_time_growth_rate)
+
+# comparison plot
+p_slr2 <- ggplot() +
+    geom_bin2d(
+        data = analysis_data_factor,
+        aes(
+            x = standing_time,
+            y = growth_rate
+        ),
+        bins = 100
+    ) +
+    scale_fill_viridis_c(
+        option = "magma",
+        name = "count"
+    ) +
+    geom_abline(
+        intercept = coef2_slr_gr[1],
+        slope = coef2_slr_gr[2],
+        color = "red"
+    ) +
+    labs(
+        y = "growth rate in cm/year",
+        x = "standing time in years"
+    ) +
+    theme_minimal()
+```
+
+```{r}
+p_slr2_density <- ggplot() +
+    geom_density(
+        data = analysis_data_factor,
+        aes(x = standing_time),
+        fill = "darkgreen",
+        alpha = 0.3
+    ) +
+    theme_minimal() +
+    labs(
+        x = "standing time in years"
+    )
+```
+
+```{r}
+p_slr_density_log <- ggplot() +
+    geom_density(
+        data = analysis_data_log,
+        aes(x = log_standing_time),
+        fill = "darkgreen",
+        alpha = 0.3
+    ) +
+    theme_minimal() +
+    labs(
+        x = "logarithm of standing time (ln)"
+    )
+```
+
+```{r}
+#| fig-cap: "Comparison of both scatter plots with the respective density plots."
+library(patchwork)
+
+p_slr2 + p_slr2_density + p_slr_log + p_slr_density_log
+```
+
+When the untransformed plot is compared with the log-plot, it is noticeable that the distribution of the data along the x-axis after scaling approaches a normal distribution, and the right skewness of the original distribution has been largely neutralized.
+
+Furthermore, the variance of the `growth_rate` in the original dataset is not constant, but this is corrected in the transformed model by rescaling the data along the x-axis, thus allowing for an approximation of homoscedasticity.
+
+Moreover, in this specific case, the logarithmization ensures that the data more clearly follow the trendline, allowing for an approximation of the condition $P(Y|X) \sim N(\mu, \sigma^2)$. Visually, it can also be seen that for a given x-value (`log_standing_time`), the predicted `growth_rate` follows an approximation tot the normal distribution, or rather, its performance is significantly better than in the untransformed model.
+
+### Tree Regression
+
+```{r}
+model_tree_final_log <- rpart(
+    data = analysis_data_log,
+    growth_rate ~ log_standing_time + total_aadt + sealed + numeric_value + genus_latin,
+    method = "anova",
+    control = rpart.control(
+        cp = 0.002
+    )
+)
+```
+
+```{r}
+model_tree_final_log$variable.importance
+```
+
+```{r}
+printcp(model_tree_final_log)
+```
+
+```{r}
+prediction_final_log <- predict(
+    model_tree_final_log,
+    newdata = analysis_data_log
+    )
+
+tree_final_metrics_log <- postResample(
+    pred = prediction_final_log,
+    obs = analysis_data_log$growth_rate
+    )
+
+tree_final_metrics_log
+```
+
+When the log transformation is applied to the tree model, it's noticeable that all metrics correspond exactly to the untransformed model. A regression tree model divides the data ordinally, without regard to the intervals between them. The only important factor is the section into which the values are assigned. However, the average of the group, which is the estimate for all points in that respective group, remains the same.
+
+## Interaction
+
+### Regression
+
+```{r}
+model_interaction_log <- lm(
+    data = analysis_data_log,
+    growth_rate ~ log_standing_time + total_aadt +
+        sealed + numeric_value + genus_latin +
+        log_standing_time:genus_latin
+)
+```
+
+```{r}
+summary(model_interaction_log)
+```
+
+```{r}
+# calculate the MAE for model_interaction_log
+MAE_6 <- model_interaction_log |>
+    residuals() |>
+    abs() |>
+    mean()
+
+MAE_6
+
+# calculate the RMSE for model_interaction_logg
+RMSE_6 <- model_interaction_log |>
+    residuals() |>
+# lambda function for squared calculation
+    (function(x) x^2)() |>
+    mean() |>
+    sqrt()
+
+# calculate R^2 for model_interaction_logg
+R2_6 <- model_interaction_log |>
+# glace() makes R2 accessible
+    glance() |>
+    pull(r.squared)
+```
+
+### Regression Trees
+
+```{r}
+# model_tree_final_interaction_log <- rpart(
+#    data = analysis_data_log,
+#    growth_rate ~ log_standing_time + total_aadt +
+#        sealed + numeric_value + genus_latin +
+#        log_standing_time:genus_latin,
+#    method = "anova",
+#    control = rpart.control(
+#        cp = 0.002
+#    )
+#)
+```
+
+An error is displayed when an attempt is made to feed an interaction term into the tree model: `Trees cannot handle interaction terms`.
+
+This is because they are non-parametric. There is no predefined function they must follow, as is the case with linear regression. Due to the additivity of factors in the linear model, interactions make sense there to illustrate the effects of variables on each other. However, regression trees create these dependencies or interactions themselves, which leads to errors if an interaction is specified from the start, as they independently search for the most efficient interaction.
+
+# Model Evaluation
+
+Having iteratively attempted to improve the models, it is now useful to examine the resulting effect. While $R^2$ indicates how well the variance is explained, it does not reveal how the outliers are handled. Therefore $R^2$ is compared to the error structure (consisting of $\text{ratio} = \text{RMSE} / \text{MAE}$) to determine wether the fitting processes have separated the noise from the model.
+
+The $\text{ratio}$ indicates how strongly the outliers influence the model.
+
+## Regression
+
+```{r}
+relationship_1 <- RMSE_1 / MAE_1
+relationship_2 <- RMSE_2 / MAE_2
+relationship_3 <- RMSE_3 / MAE_3
+relationship_4 <- RMSE_4 / MAE_4
+relationship_5 <- RMSE_5 / MAE_5
+relationship_6 <- RMSE_6 / MAE_6
+
+model_comparison_data <- data.frame(
+    model = c(
+        "SLR trunk_circumference",
+        "SLR growth_rate",
+        "MLR growth_rate",
+        "MLR growth_rate factor",
+        "MLR log growth rate",
+        "MLR log interaction gr"
+    ),
+    R2 = c(
+        R2_1,
+        R2_2,
+        R2_3,
+        R2_4,
+        R2_5,
+        R2_6
+    ),
+    ratio = c(
+        relationship_1,
+        relationship_2,
+        relationship_3,
+        relationship_4,
+        relationship_5,
+        relationship_6
+    )
+)
+
+model_comparison_data <- model_comparison_data |>
+    mutate(
+        model = factor(
+            model,
+            levels = c(
+                "SLR trunk_circumference",
+                "SLR growth_rate",
+                "MLR growth_rate",
+                "MLR growth_rate factor",
+                "MLR log growth rate",
+                "MLR log interaction gr"
+            )
+        )
+    )
+```
+
+```{r}
+p_R2 <- ggplot() +
+    geom_point(
+        data = model_comparison_data,
+        aes(
+            x = model,
+            y = R2
+        )
+    ) +
+    geom_line(
+        data = model_comparison_data,
+        aes(
+            x = model,
+            y = R2,
+            group = 1
+        )
+    ) +
+    labs(
+        x = "Model"
+    ) +
+    ylim(0, 1) +
+    geom_text(
+        data = model_comparison_data,
+        aes(
+            x = model,
+            y = R2,
+            label = round(R2, 2)
+        ),
+        vjust = -2,
+        size = 4
+    ) +
+    theme(
+        axis.text.x = element_text(
+            angle = 45,
+            hjust = 1
+        )
+    )
+```
+
+```{r}
+p_ratio <- ggplot() +
+    geom_point(
+        data = model_comparison_data,
+        aes(
+            x = model,
+            y = ratio
+        )
+    ) +
+    geom_line(
+        data = model_comparison_data,
+        aes(
+            x = model,
+            y = ratio,
+            group = 1
+        )
+    ) +
+    labs(
+        x = NULL
+    ) +
+    ylim(1.00, 1.60) +
+        geom_text(
+        data = model_comparison_data,
+        aes(
+            x = model,
+            y = ratio,
+            label = round(ratio, 2)
+        ),
+        vjust = -2,
+        size = 4
+    ) +
+    theme(axis.text.x = element_blank())
+```
+
+```{r}
+#| fig-cap: "Metric performance of the linear regression models."
+p_ratio / p_R2
+```
+
+Improvement of $R^2$:
+An improvement in model performance can be observed when examining the lower panel showing the $R^2$ curve across the different models. Adding `genus` as a factor variable and performing the logarithmic transformation more than doubled the variance explained by the model.
+
+Stagnation of the error structure:
+The upper panel shows the curve of the ratio of $RMSE$ to $MAE$. This ratio remains constant at approximately 1.35 across all models. It can be assumed that this value does not decrease because biologically determined outliers exist independently of mathematical transformations and adjustments. This suggests that the limit of predictions with the specific given variables could have been reached.
+
+## Tree Regression
+
+```{r}
+t_relationship_1 <- tree_base_metrics[1] / tree_base_metrics[3]
+t_relationship_2 <- tree_big_metrics[1] / tree_big_metrics[3]
+t_relationship_3 <- tree_final_metrics[1] / tree_final_metrics[3]
+t_relationship_4 <- tree_final_metrics_log[1] / tree_final_metrics_log[3]
+
+
+model_comparison_data2 <- data.frame(
+    model = c(
+        "tree base model",
+        "tree big model",
+        "tree final model",
+        "tree model log"
+    ),
+    R2 = c(
+        tree_base_metrics[2],
+        tree_big_metrics[2],
+        tree_final_metrics[2],
+        tree_final_metrics_log[2]
+    ),
+    ratio = c(
+        t_relationship_1,
+        t_relationship_2,
+        t_relationship_3,
+        t_relationship_4
+    )
+)
+
+model_comparison_data2 <- model_comparison_data2 |>
+    mutate(
+        model = factor(
+            model,
+            levels = c(
+                "tree base model",
+                "tree big model",
+                "tree final model",
+                "tree model log"
+            )
+        )
+    )
+```
+
+```{r}
+p_R2_2 <- ggplot() +
+    geom_point(
+        data = model_comparison_data2,
+        aes(
+            x = model,
+            y = R2
+        )
+    ) +
+    geom_line(
+        data = model_comparison_data2,
+        aes(
+            x = model,
+            y = R2,
+            group = 1
+        )
+    ) +
+    labs(
+        x = "Model"
+    ) +
+    ylim(0, 1) +
+    geom_text(
+        data = model_comparison_data2,
+        aes(
+            x = model,
+            y = R2,
+            label = round(R2, 2)
+        ),
+        vjust = -2,
+        size = 4
+    ) +
+    theme(
+        axis.text.x = element_text(
+            angle = 45,
+            hjust = 1
+        )
+    )
+```
+
+```{r}
+p_ratio_2 <- ggplot() +
+    geom_point(
+        data = model_comparison_data2,
+        aes(
+            x = model,
+            y = ratio
+        )
+    ) +
+    geom_line(
+        data = model_comparison_data2,
+        aes(
+            x = model,
+            y = ratio,
+            group = 1
+        )
+    ) +
+    labs(
+        x = NULL
+    ) +
+    ylim(1.00, 1.60) +
+        geom_text(
+        data = model_comparison_data2,
+        aes(
+            x = model,
+            y = ratio,
+            label = round(ratio, 2)
+        ),
+        vjust = -2,
+        size = 4
+    ) +
+    theme(axis.text.x = element_blank())
+```
+
+```{r}
+#| fig-cap: "Metric performance of the regression tree models."
+p_ratio_2 / p_R2_2
+```
+
+Improvement of $R^2$:
+In the final model, the regression tree achieves a slightly higher $R^2$ value (0.40) than the linear regression. This may be due to the fact that the tree fitted the data better in non-linear patterns.
+
+Stagnation of the error structure:
+Here, the ratio remains constant across all models, indicating an error structure that cannot be corrected by mathematical adjustments.
+
+```{r}
+analysis_data_region <- analysis_data_log |>
+    mutate(
+        prediction_lm = predict(
+            model_interaction_log,
+            newdata = analysis_data_log
+        ),
+        prediction_tree = predict(
+            model_tree_final,
+            newdata = analysis_data_log
+        ),
+        residuals_lm = growth_rate - prediction_lm,
+        residuals_tree = growth_rate - prediction_tree
+    )
+
+region_comp <- analysis_data_region |>
+    filter(standing_time > 100) |>
+    summarise(
+        MAE_lm = mean(abs(residuals_lm)),
+        MAE_tree = mean(abs(residuals_tree))
+    )
+
+region_comp
+```
