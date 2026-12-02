@@ -6,6 +6,10 @@ The project analyses how soil sealing, traffic volume and depth to groundwater a
 
 The report as PDF: [Coursework_Trees.pdf](Coursework_Trees.pdf)
 
+![Average street tree growth by district](https://franzkoerner.com/projekte/baumwachstum-hamburg/wachstum-stadtteile.png)
+
+*Average annual growth of street trees by district in cm per year. Grey: port area without data.*
+
 ## Data
 
 All data come from the [Hamburg Transparency Portal](https://transparenz.hamburg.de) and are not included in this repository. The files are expected in `datasets/`:
@@ -20,6 +24,6 @@ All data come from the [Hamburg Transparency Portal](https://transparenz.hamburg
 
 Requires R, Quarto and the packages tidyverse, here, sf, ggridges, ggcorrplot, broom, rpart, rpart.plot, caret and patchwork.
 
-```
+```         
 quarto render Coursework_Trees.qmd
 ```
